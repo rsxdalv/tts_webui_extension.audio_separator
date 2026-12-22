@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tts_webui_extension.audio_separator"
-version = "0.0.1"
+version = "0.1.0"
 description = "Audio Separator"
 authors = [
     {name = "rsxdalv"}
@@ -16,9 +16,8 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "audio-separator",
-    "protobuf==4.25.3",
-    "onnxruntime-gpu==1.18.1",
+    "audio-separator[gpu]; sys_platform != 'darwin'",
+    "audio-separator[cpu]; sys_platform == 'darwin'",
 ]
 
 [project.urls]

@@ -1,31 +1,104 @@
-import gradio as gr
-import torch
 import os
+import time
 
-from transformers import AutoTokenizer, AutoFeatureExtractor
+import gradio as gr
 
 from tts_webui.utils.get_path_from_root import get_path_from_root
-from tts_webui.decorators.gradio_dict_decorator import dictionarize
-from tts_webui.utils.randomize_seed import randomize_seed_ui
+from tts_webui.utils.list_dir_models import unload_model_button
 from tts_webui.utils.manage_model_state import manage_model_state
-from tts_webui.utils.list_dir_models import model_select_ui, unload_model_button
-from tts_webui.decorators.decorator_apply_torch_seed import decorator_apply_torch_seed
-from tts_webui.decorators.decorator_log_generation import decorator_log_generation
-from tts_webui.decorators.decorator_save_metadata import decorator_save_metadata
-from tts_webui.decorators.decorator_save_wav import decorator_save_wav
-from tts_webui.decorators.decorator_add_base_filename import decorator_add_base_filename
-from tts_webui.decorators.decorator_add_date import decorator_add_date
-from tts_webui.decorators.decorator_add_model_type import decorator_add_model_type
-from tts_webui.decorators.log_function_time import log_function_time
+from tts_webui.utils.open_folder import open_folder
 
-from tts_webui.extensions_loader.decorator_extensions import (
-    decorator_extension_outer,
-    decorator_extension_inner,
-)
+MODEL_DIR = get_path_from_root("data", "models", "audio_separator")
+OUTPUT_DIR = get_path_from_root("outputs", "audio_separator")
+
+# A short list to start from. Any other file name from `audio-separator --list_models`
+# can be typed into the box.
+MODELS = [
+    ("UVR-MDX-NET Inst HQ 3 (instrumental / vocals)", "UVR-MDX-NET-Inst_HQ_3.onnx"),
+    ("Kim Vocal 2 (vocals)", "Kim_Vocal_2.onnx"),
+    ("UVR-MDX-NET Karaoke 2 (lead / backing vocals)", "UVR_MDXNET_KARA_2.onnx"),
+    ("VR 2_HP-UVR (instrumental / vocals)", "2_HP-UVR.pth"),
+    ("VR DeEcho-DeReverb", "UVR-DeEcho-DeReverb.pth"),
+    ("VR DeNoise", "UVR-DeNoise.pth"),
+    ("BS-Roformer 1297 (instrumental / vocals)", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"),
+]
+
+
+@manage_model_state("audio_separator")
+def get_separator(model_name):
+    from audio_separator.separator import Separator
+
+    separator = Separator(model_file_dir=MODEL_DIR, output_dir=OUTPUT_DIR)
+    # downloads the model on first use
+    separator.load_model(model_filename=model_name)
+    return separator
+
+
+def separate(input_audio, model_name):
+    if not input_audio:
+        raise gr.Error("Add an input audio file first.")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    outputs = get_separator(model_name).separate(input_audio)
+
+    # The output names carry only the input's name, so each run gets its own folder.
+    run_dir = os.path.join(OUTPUT_DIR, f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{time.time_ns() % 1_000_000:06d}")
+    os.makedirs(run_dir)
+    stems = []
+    for output in outputs:
+        name = os.path.basename(output)
+        target = os.path.join(run_dir, name)
+        os.replace(os.path.join(OUTPUT_DIR, name), target)
+        stems.append(target)
+
+    if not stems:
+        raise gr.Error("The model produced no output, see the console for details.")
+
+    first, second = (stems + [None, None])[:2]
+    return first, second, stems
+
+
+def open_output_folder():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    open_folder(OUTPUT_DIR)
+
+
+def ui():
+    gr.Markdown(
+        """
+    # Audio Separator
+    Splits audio into stems (for example vocals and instrumental) with the UVR models, using
+    [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator).
+    A model is downloaded the first time it is used.
+    """
+    )
+    with gr.Row(equal_height=False):
+        with gr.Column():
+            input_audio = gr.Audio(label="Input Audio", type="filepath")
+            model_name = gr.Dropdown(
+                label="Model",
+                choices=MODELS,  # type: ignore
+                value=MODELS[0][1],
+                allow_custom_value=True,
+            )
+            button = gr.Button("Separate", variant="primary")
+            unload_model_button("audio_separator")
+        with gr.Column():
+            stem_1 = gr.Audio(label="Stem 1", type="filepath", interactive=False)
+            stem_2 = gr.Audio(label="Stem 2", type="filepath", interactive=False)
+            files = gr.File(label="All stems", file_count="multiple", interactive=False)
+            gr.Button("Open outputs folder").click(fn=open_output_folder)
+
+    button.click(
+        fn=separate,
+        inputs=[input_audio, model_name],
+        outputs=[stem_1, stem_2, files],
+        api_name="audio_separator",
+    )
 
 
 def extension__tts_generation_webui():
-    main_ui()
+    ui()
     return {
         "package_name": "tts_webui_extension.audio_separator",
         "name": "Audio Separator",
@@ -42,177 +115,10 @@ def extension__tts_generation_webui():
     }
 
 
-device = "cuda:0" if torch.cuda.is_available() else "cpu"
-
-
-repo_id = "parler-tts/parler-tts-mini-v1"
-repo_id_large = "ylacombe/parler-large-v1-og"
-
-feature_extractor = AutoFeatureExtractor.from_pretrained(repo_id)
-SAMPLE_RATE = feature_extractor.sampling_rate
-
-LOCAL_DIR = os.path.join("data", "models", "parler_tts")
-LOCAL_MODEL_DIR = os.path.join(LOCAL_DIR, "cache")
-
-
-@manage_model_state(model_namespace="parler_tts")
-def get_parler_tts_model(
-    model_name=repo_id, attn_implementation=None, compile_mode=None
-):
-    from parler_tts import ParlerTTSForConditionalGeneration
-
-    model = ParlerTTSForConditionalGeneration.from_pretrained(
-        model_name,
-        cache_dir=LOCAL_MODEL_DIR,
-        attn_implementation=attn_implementation,
-        # attn_implementation = "eager" # "sdpa" or "flash_attention_2"
-    ).to(device)
-
-    if compile_mode is not None:
-        # compile_mode = "default"  # chose "reduce-overhead" for 3 to 4x speed-up
-        model.generation_config.cache_implementation = "static"
-        # compile the forward pass
-        model.forward = torch.compile(model.forward, mode=compile_mode)
-
-    return model
-
-
-@manage_model_state(model_namespace="parler_tts_tokenizer")
-def get_tokenizer(model_name=repo_id):
-    return AutoTokenizer.from_pretrained(model_name, cache_dir=LOCAL_MODEL_DIR)
-
-
-@decorator_extension_outer
-@decorator_apply_torch_seed
-@decorator_save_metadata
-@decorator_save_wav
-@decorator_add_model_type("parler_tts")
-@decorator_add_base_filename
-@decorator_add_date
-@decorator_log_generation
-@decorator_extension_inner
-@log_function_time
-def generate_parler_tts(
-    text,
-    description,
-    model_name,
-    attn_implementation=None,
-    compile_mode=None,
-    **kwargs,
-):
-    tokenizer = get_tokenizer(repo_id)
-    inputs = tokenizer(description.strip(), return_tensors="pt").to(device)
-    prompt = tokenizer(text, return_tensors="pt").to(device)
-
-    model = get_parler_tts_model(
-        model_name, attn_implementation=attn_implementation, compile_mode=compile_mode
-    )
-
-    generation = model.generate(
-        input_ids=inputs.input_ids,
-        prompt_input_ids=prompt.input_ids,
-        attention_mask=inputs.attention_mask,
-        prompt_attention_mask=prompt.attention_mask,
-        do_sample=True,
-        temperature=1.0,
-    )
-
-    return {"audio_out": (SAMPLE_RATE, generation.squeeze(0).cpu().numpy())}
-
-
-def parler_tts_params_ui():
-    text = gr.Textbox(
-        label="Text",
-        value="Hey, how are you doing today?",
-    )
-    description = gr.Textbox(
-        label="Context",
-        value="A female speaker delivers a slightly expressive and animated speech with a moderate speed and pitch. The recording is of very high quality, with the speaker's voice sounding clear and very close up.",
-    )
-
-    return {text: "text", description: "description"}
-
-
-def main_ui():
-    gr.Markdown(
-        """
-    This extension is not yet available as an UI, it can only be used with command line.
-
-    To use it, simply run the following command inside of the tts-generation-webui/installer_scripts/conda_env_cmd.bat terminal:
-
-    ```
-    audio-separator file.mp3 --model_filename UVR-MDX-NET-Inst_HQ_3.onnx
-    ```
-    """
-    )
-    return
-
-    gr.Markdown(
-        """
-        # Parler-TTS
-        Parler-TTS is a training and inference library for high-fidelity text-to-speech (TTS) models.
-
-        
-        More models can be found at: https://huggingface.co/models?filter=parler_tts
-        """
-    )
-
-    with gr.Column():
-        with gr.Column():
-            parler_tts_params = parler_tts_params_ui()
-
-            with gr.Row():
-                model_name = model_select_ui(
-                    [
-                        ("Parler-TTS Mini v1", repo_id),
-                        ("Parler-TTS Large v1", repo_id_large),
-                    ],
-                    "parler_tts",
-                )
-                seed, randomize_seed_callback = randomize_seed_ui()
-
-            attn_implementation = gr.Dropdown(
-                choices=["eager", "sdpa", "flash_attention_2"],
-                label="Attention Implementation",
-                value="sdpa",
-            )
-
-            compile_mode = gr.Dropdown(
-                choices=[("None", None), "default", "reduce-overhead"],
-                label="Compile Mode",
-                value=None,
-            )
-
-            unload_model_button("parler_tts")
-
-        with gr.Column():
-            audio_out = gr.Audio(
-                label="Parler-TTS generation", type="numpy", elem_id="audio_out"
-            )
-
-    gr.Button("Generate Audio", variant="primary").click(
-        **randomize_seed_callback
-    ).then(
-        **dictionarize(
-            fn=generate_parler_tts,
-            inputs={
-                **parler_tts_params,
-                seed: "seed",
-                model_name: "model_name",
-                attn_implementation: "attn_implementation",
-                compile_mode: "compile_mode",
-            },
-            outputs={"audio_out": audio_out},
-        ),
-        api_name="parler_tts",
-    )
-
-
 if __name__ == "__main__":
     if "demo" in locals():
-        demo.close()
-
+        locals()["demo"].close()
     with gr.Blocks() as demo:
-        main_ui()
+        ui()
 
     demo.launch()
